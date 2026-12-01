@@ -2891,6 +2891,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
   <div class="dialog-box" style="width:86%;">
     <div class="dialog-title">导入小说</div>
     <button class="btn ghost" id="novelFileBtn2" style="margin-bottom:10px;">导入 TXT 文件</button>
+    <div class="ap-desc" id="novelFileInfo" style="display:none;background:#f0e8fa;border-radius:10px;padding:9px 11px;margin-bottom:10px;"></div>
     <textarea class="ap-textarea" id="novelPasteInput" placeholder="或把小说全文粘贴到这里，自动转成书籍..." style="min-height:140px;"></textarea>
     <label class="field" style="display:block;"><span>书名</span><input type="text" id="novelTitleInput" placeholder="给这本书起个名字"></label>
     <div class="mail-detail-actions"><button class="mail-action-btn btn-fav" id="novelImportCancel2">取消</button><button class="mail-action-btn btn-reply" id="novelImportSave2">存入书库</button></div>
@@ -3027,6 +3028,36 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
   }
   updateClock(); setInterval(updateClock, 1000);
 
+  // ===== 跨环境兼容层（嵌入其他网页 / 旧版 iOS / 安卓） =====
+  (function(){
+    // 宿主页面若缺少 viewport meta，自动补全（保证移动端缩放与安全区正确）
+    if(!document.querySelector('meta[name="viewport"]')){
+      var mv=document.createElement("meta"); mv.name="viewport";
+      mv.content="width=device-width, initial-scale=1, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content";
+      document.head.appendChild(mv);
+    }
+    // 旧版 Safari/WebView 不支持 CSS inset 简写 → 展开为 top/right/bottom/left
+    function expandInset(rules){
+      for(var i=0;i<rules.length;i++){
+        var r=rules[i];
+        if(r.type===4){ expandInset(r.cssRules); continue; }
+        if(r.type!==1||!r.style) continue;
+        var ins=r.style.getPropertyValue("inset");
+        if(ins){
+          var parts=ins.trim().split(/\s+/);
+          var t=parts[0], rr=parts.length>1?parts[1]:t, b=parts.length>2?parts[2]:t, l=parts.length>3?parts[3]:rr;
+          r.style.removeProperty("inset");
+          r.style.setProperty("top",t); r.style.setProperty("right",rr); r.style.setProperty("bottom",b); r.style.setProperty("left",l);
+        }
+      }
+    }
+    try{
+      for(var si=0;si<document.styleSheets.length;si++){
+        try{ expandInset(document.styleSheets[si].cssRules); }catch(e){}
+      }
+    }catch(e){}
+  })();
+
   // ===== 全屏自适应：可视高度动态跟随浏览器工具栏收展（iOS / Android） =====
   function setAppVh(){
     var h=window.innerHeight, top=0;
@@ -3157,7 +3188,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
   }
   function pgTry(){
     var v=$("pgInput").value;
-    if(v==="violet"){ $("pgError").textContent=""; $("pgInput").value=""; unlockApp(); }
+    if(v==="loveyun"){ $("pgError").textContent=""; $("pgInput").value=""; unlockApp(); }
     else{
       $("pgError").textContent="密码不正确";
       var inp=$("pgInput"); inp.classList.remove("shake"); void inp.offsetWidth; inp.classList.add("shake"); inp.value="";
@@ -9691,21 +9722,39 @@ var CP_REJECT_POOL=[
   }
   $("novelLibClose").addEventListener("click",function(){ $("novelLibOverlay").classList.remove("open"); });
   $("novelSearchInput").addEventListener("input",function(){ novelSearch=this.value.trim(); renderNovelLib(); });
-  $("novelImportBtn").addEventListener("click",function(){ $("novelPasteInput").value=""; $("novelTitleInput").value=""; $("novelImportModal2").classList.add("open"); });
+  $("novelImportBtn").addEventListener("click",function(){ $("novelPasteInput").value=""; $("novelTitleInput").value=""; novelPendingContent=""; $("novelFileInfo").style.display="none"; $("novelImportModal2").classList.add("open"); });
   $("novelImportCancel2").addEventListener("click",function(){ $("novelImportModal2").classList.remove("open"); });
+  var novelPendingContent="";
   $("novelFileBtn2").addEventListener("click",function(){ $("novelFileInput2").click(); });
   $("novelFileInput2").addEventListener("change",function(e){
     var f=e.target.files&&e.target.files[0]; e.target.value=""; if(!f)return;
-    var rd=new FileReader(); rd.onload=function(ev){ $("novelPasteInput").value=ev.target.result; if(!$("novelTitleInput").value) $("novelTitleInput").value=f.name.replace(/\.[^.]+$/,""); }; rd.readAsText(f);
+    if(f.size>10*1024*1024){ toast("文件超过10MB，请拆分后再导入"); return; }
+    toast("正在读取书籍…");
+    var rd=new FileReader();
+    rd.onload=function(ev){
+      var buf=ev.target.result, text="";
+      try{ text=new TextDecoder("utf-8",{fatal:true}).decode(buf); }
+      catch(err){ try{ text=new TextDecoder("gbk").decode(buf); }catch(e2){ text=new TextDecoder("utf-8").decode(buf); } }
+      novelPendingContent=text;
+      if(!$("novelTitleInput").value) $("novelTitleInput").value=f.name.replace(/\.[^.]+$/,"");
+      $("novelPasteInput").value="";
+      var info=$("novelFileInfo");
+      info.style.display="block";
+      info.textContent="📖 已识别《"+f.name+"》：全文约 "+text.length+" 字（"+(f.size/1024/1024).toFixed(1)+"MB），全文已在后台就绪，点「存入书库」即可，不会卡顿。";
+    };
+    rd.readAsArrayBuffer(f);
   });
   $("novelImportSave2").addEventListener("click",async function(){
-    var content=$("novelPasteInput").value; var title=$("novelTitleInput").value.trim();
-    if(!content.trim()){ toast("请粘贴小说内容或导入文件"); return; }
+    var pasted=$("novelPasteInput").value;
+    var content=pasted.trim()?pasted:novelPendingContent;
+    var title=$("novelTitleInput").value.trim();
+    if(!content||!content.trim()){ toast("请粘贴小说内容或导入文件"); return; }
+    if(content.length>10*1024*1024){ toast("内容超过10MB，请拆分后再导入"); return; }
     if(!title) title="未命名小说";
     if(novelLib.length>=20){ toast("书库已满（最多20本），先删除一些吧"); return; }
     var id="nb"+Date.now()+"_"+Math.random().toString(36).slice(2,6);
     try{ await dbPut("novelLib",{id:id,title:title,content:content,page:0,bg:"",createdAt:Date.now()}); }catch(e){ toast("保存失败"); return; }
-    $("novelImportModal2").classList.remove("open"); await loadNovelLib(); renderNovelLib(); toast("《"+title+"》已存入书库");
+    $("novelImportModal2").classList.remove("open"); novelPendingContent=""; await loadNovelLib(); renderNovelLib(); toast("《"+title+"》已存入书库");
   });
   function nr2Pages(content){ var per=240; var pages=[]; for(var i=0;i<content.length;i+=per){ pages.push(content.slice(i,i+per)); } return pages.length?pages:["（空）"]; }
   function nr2Open(book,fid){
