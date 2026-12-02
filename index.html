@@ -2291,6 +2291,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
         <div class="chat-more-menu" id="chatHeadMenu">
           <button class="chat-more-item" id="headCallBtn"><svg width="18" height="18" viewBox="0 0 24 24" fill="#8f5fc9"><path d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/></svg> 打电话</button>
           <button class="chat-more-item" id="headBlockBtn">🚫 拉黑联系人</button>
+          <button class="chat-more-item" id="headClearBtn">🗑 删除聊天记录</button>
         </div>
         
         <div class="chat-messages" id="chatMessages"></div>
@@ -3099,7 +3100,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
   function fmtDateStr(str){ if (!str) return ""; var p = str.split("-"); return p[0]+"."+p[1]+"."+p[2]; }
 
   // ========== IndexedDB ==========
-  var DB_NAME = "violet_db"; var DB_VERSION = 4; var dbPromise = null;
+  var DB_NAME = "violet_db"; var DB_VERSION = 5; var dbPromise = null;
   function openDB(){
     if (!dbPromise){
       dbPromise = new Promise(function(resolve,reject){
@@ -3115,6 +3116,8 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
           if (!db.objectStoreNames.contains("sleepAssets")) db.createObjectStore("sleepAssets",{keyPath:"id"});
           if (!db.objectStoreNames.contains("voiceLib")) db.createObjectStore("voiceLib",{keyPath:"id"});
           if (!db.objectStoreNames.contains("novelLib")) db.createObjectStore("novelLib",{keyPath:"id"});
+          if (!db.objectStoreNames.contains("chatLogs")) db.createObjectStore("chatLogs",{keyPath:"id"});
+          if (!db.objectStoreNames.contains("bigBlobs")) db.createObjectStore("bigBlobs",{keyPath:"id"});
         };
         req.onsuccess = function(){ resolve(req.result); };
         req.onerror = function(){ dbPromise = null; reject(req.error); };
@@ -3162,6 +3165,87 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
         tx.onerror = function(){ reject(tx.error); };
       });
     });
+  }
+
+  // ========== 存储升级：大图片自动转存 IndexedDB，彻底解决 localStorage 容量不足 ==========
+  // 原理：localStorage 全站只有约 5MB，以前头像/聊天背景/朋友圈图片等 base64 大图全部塞在里面，
+  // 塞满后新数据写入失败，刷新就回滚到旧快照，看起来像“联系人和聊天记录被删了”。
+  // 现在所有超过 2KB 的 dataURL 自动转存到 IndexedDB（手机浏览器上可用数百 MB 以上），
+  // localStorage 只留轻量引用标记；读取时自动还原，任何情况下都不会自动删除用户数据。
+  var __rawStore = __store;
+  var blobCache = {};            // id -> dataURL 内存缓存
+  var blobPendingWrites = {};    // key -> 尚未落盘的完整值（保证写入后立即可读）
+  var blobWriteSeq = {};         // key -> 写入序号，防止旧写入覆盖新写入
+  var DATAURL_RE = /data:[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g;
+  var BLOB_MARK_RE = /@@IDB:([a-zA-Z0-9_]+)@@/g;
+  var __storageWarnAt = 0;
+  function storageWarn(){ var now=Date.now(); if(now-__storageWarnAt>8000){ __storageWarnAt=now; toast("本地存储空间不足，本次改动可能未保存，请先导出备份再清理"); } }
+  function blobIdOf(s){ var h=0x811c9dc5; for(var i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=(h+((h<<1)+(h<<4)+(h<<7)+(h<<8)+(h<<24)))>>>0; } return "b"+s.length.toString(36)+"_"+h.toString(36); }
+  function packBigString(v){
+    var blobs=[];
+    var slim=v.replace(DATAURL_RE,function(m){
+      if(m.length<=2048) return m;
+      var id=blobIdOf(m);
+      if(!blobCache[id]){ blobCache[id]=m; blobs.push({id:id,dataUrl:m,createdAt:Date.now()}); }
+      return "@@IDB:"+id+"@@";
+    });
+    return {slim:slim,blobs:blobs};
+  }
+  function unpackBigString(v){
+    if(typeof v!=="string"||v.indexOf("@@IDB:")<0) return v;
+    return v.replace(BLOB_MARK_RE,function(m,id){ return blobCache[id]||m; });
+  }
+  __store = {
+    getItem:function(k){
+      if(Object.prototype.hasOwnProperty.call(blobPendingWrites,k)) return blobPendingWrites[k];
+      var v=__rawStore.getItem(k);
+      return v==null?v:unpackBigString(v);
+    },
+    setItem:function(k,v){
+      v=String(v);
+      if(v.length>2048&&v.indexOf("data:")>-1){
+        var p=packBigString(v);
+        if(p.blobs.length){
+          blobPendingWrites[k]=v;
+          var seq=(blobWriteSeq[k]=(blobWriteSeq[k]||0)+1);
+          Promise.all(p.blobs.map(function(b){ return dbPut("bigBlobs",b); })).then(function(){
+            if(blobWriteSeq[k]!==seq) return; // 已有更新的写入，跳过本次落盘
+            try{ __rawStore.setItem(k,p.slim); delete blobPendingWrites[k]; }
+            catch(e){ storageWarn(); } // 落盘失败时保留内存完整值，绝不删除用户数据
+          }).catch(function(){
+            if(blobWriteSeq[k]!==seq) return;
+            try{ __rawStore.setItem(k,v); delete blobPendingWrites[k]; }
+            catch(e){ storageWarn(); }
+          });
+          return;
+        }
+      }
+      __rawStore.setItem(k,v);
+    },
+    removeItem:function(k){ delete blobPendingWrites[k]; __rawStore.removeItem(k); },
+    clear:function(){ blobPendingWrites={}; __rawStore.clear(); },
+    key:function(i){ return __rawStore.key(i); },
+    get length(){ return __rawStore.length; }
+  };
+  function hydrateObjBig(o,depth){
+    if(!o||typeof o!=="object"||depth>8) return;
+    var keys=Object.keys(o);
+    for(var i=0;i<keys.length;i++){
+      var val=o[keys[i]];
+      if(typeof val==="string"){ if(val.indexOf("@@IDB:")>-1) o[keys[i]]=unpackBigString(val); }
+      else if(val&&typeof val==="object") hydrateObjBig(val,depth+1);
+    }
+  }
+  function hydrateBigBlobs(){
+    return dbGetAll("bigBlobs").then(function(recs){
+      (recs||[]).forEach(function(r){ if(r&&r.id&&typeof r.dataUrl==="string") blobCache[r.id]=r.dataUrl; });
+      [state,appearanceData,momentsData,mailBoxes,recordData,groups,periodData].forEach(function(o){ try{ hydrateObjBig(o,0); }catch(e){} });
+      try{ renderAppearances(); }catch(e){}
+      try{ renderCard(state); renderSubCard(); }catch(e){}
+      try{ renderContactCards(); renderFriendList(); renderProfileCards(); }catch(e){}
+      try{ syncAllAvatars(); refreshChatProfile(); }catch(e){}
+      try{ updateChatBadge(); }catch(e){}
+    }).catch(function(){});
   }
 
   // ========== 加载页 ==========
@@ -4766,7 +4850,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
         }
       }catch(e){ data.data.music=[]; }
     }
-    if(selected.indexOf("chat")!==-1){ try{ data.data.chat = JSON.parse(__store.getItem(STORAGE_KEY_CHAT)||"null"); }catch(e){} }
+    if(selected.indexOf("chat")!==-1){ try{ data.data.chat = JSON.parse(JSON.stringify(chatData)); }catch(e){} }
     if(selected.indexOf("appearance")!==-1){ try{ data.data.appearance = JSON.parse(__store.getItem(STORAGE_KEY_APPEARANCE)||"null"); }catch(e){} }
     if(selected.indexOf("period")!==-1){ data.data.period = periodData; }
     if(selected.indexOf("mail")!==-1){ data.data.mail = {boxes:mailBoxes}; }
@@ -4810,7 +4894,14 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
             }
           }
         }
-        if(d.chat && d.chat.fox){ try{ __store.setItem(STORAGE_KEY_CHAT, JSON.stringify(d.chat)); }catch(err){} }
+        if(d.chat && typeof d.chat==="object"){
+          try{
+            Object.keys(d.chat).forEach(function(fid){ if(Array.isArray(d.chat[fid])) chatData[fid]=d.chat[fid]; });
+            if(dreamDeleted()) delete chatData.fox;
+            saveChatNow();
+            try{ __store.removeItem(STORAGE_KEY_CHAT); }catch(err){}
+          }catch(err){}
+        }
         if(d.appearance){ try{ __store.setItem(STORAGE_KEY_APPEARANCE, JSON.stringify(d.appearance)); }catch(err){} }
         if(d.period && d.period.records){ periodData = Object.assign(periodData, d.period); savePeriod(); }
         if(d.mail && d.mail.boxes){ mailBoxes = d.mail.boxes; saveMail(); }
@@ -5148,6 +5239,22 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
     var p=getFriendProfile(currentFriendId);
     setBlocked(currentFriendId,!p.blocked);
     toast(p.blocked?"已解除拉黑":"已拉黑，对方将无法发送消息");
+  });
+  // 删除聊天记录：只清空当前联系人的全部消息（含图片/视频缓存），释放储存空间，不影响联系人本身
+  $("headClearBtn").addEventListener("click",function(){
+    $("chatHeadMenu").classList.remove("open");
+    var fid=currentFriendId; if(!fid) return;
+    var name=getFriendProfile(fid).name;
+    zkConfirm("确定清除与「"+name+"」的全部聊天记录吗？清除后不可恢复。",function(){
+      var msgs=chatData[fid]||[];
+      var mediaIds=[];
+      msgs.forEach(function(m){ if(m&&m.mediaIds) mediaIds=mediaIds.concat(m.mediaIds); if(m&&m.mediaId) mediaIds.push(m.mediaId); });
+      chatData[fid]=[];
+      saveChat();
+      mediaIds.forEach(function(mid){ try{ dbDelete("chatMedia",mid).catch(function(){}); }catch(e){} delete mediaUrlCache[mid]; });
+      renderMessages(); renderFriendList(); updateChatBadge();
+      toast("已清除与TA的所有聊天记录");
+    });
   });
 
   function addCallMessage(text, duration) {
@@ -5563,10 +5670,99 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
   }, 10000);
 
   // ========== 聊天核心 ==========
-  var chatData={fox:[{from:"them",text:"嗨，今天也要好好照顾自己呀。看看今天的字卡吧～",time:new Date().toISOString()}]};
-  try{ var rawChat=__store.getItem(STORAGE_KEY_CHAT); if(rawChat){ var parsed=JSON.parse(rawChat); if(parsed&&parsed.fox) chatData=parsed; } }catch(e){}
-  if(dreamDeleted()) delete chatData.fox;
-  function saveChat(){ try{ __store.setItem(STORAGE_KEY_CHAT,JSON.stringify(chatData)); }catch(e){} }
+  // ===== 聊天记录：每个联系人单独一条 IndexedDB 记录（chatLogs），分开储存、互不挤占 =====
+  var chatData={};
+  var chatReady=false, chatPendingSave=false, chatUseFallback=false;
+  var chatLastSaved={};
+  var chatSaveTimer=null, chatWarnAt=0;
+  function chatWarn(){ var now=Date.now(); if(now-chatWarnAt>8000){ chatWarnAt=now; toast("聊天记录保存失败，请稍后重试或导出备份"); } }
+  function chatFallbackKey(fid){ return "violet_chat_log_v2:"+fid; }
+  function chatMergePending(map){
+    Object.keys(chatData).forEach(function(fid){
+      if(Array.isArray(chatData[fid])&&chatData[fid].length){ map[fid]=(map[fid]||[]).concat(chatData[fid]); }
+    });
+    return map;
+  }
+  function chatReadLegacy(){
+    var legacy=null;
+    try{ var raw=__store.getItem(STORAGE_KEY_CHAT); if(raw) legacy=JSON.parse(raw); }catch(e){}
+    return (legacy&&typeof legacy==="object")?legacy:null;
+  }
+  function afterChatLoaded(){
+    try{ refreshFriends(); renderFriendList(); updateChatBadge(); }catch(e){}
+    try{ if(chatView.classList.contains("in-room")) renderMessages(); }catch(e){}
+    if(chatPendingSave){ chatPendingSave=false; saveChat(); }
+  }
+  function loadChatLogs(){
+    return dbGetAll("chatLogs").then(function(recs){
+      var map={};
+      (recs||[]).forEach(function(r){ if(r&&r.id&&Array.isArray(r.msgs)) map[r.id]=r.msgs; });
+      var legacy=chatReadLegacy();
+      var firstRun=!Object.keys(map).length&&!legacy;
+      if(legacy){ Object.keys(legacy).forEach(function(fid){ if(Array.isArray(legacy[fid])&&!map[fid]) map[fid]=legacy[fid]; }); }
+      map=chatMergePending(map);
+      chatData=map;
+      if(dreamDeleted()) delete chatData.fox;
+      if(firstRun&&!dreamDeleted()&&!chatData.fox){ chatData.fox=[{from:"them",text:"嗨，今天也要好好照顾自己呀。看看今天的字卡吧～",time:new Date().toISOString()}]; }
+      Object.keys(chatData).forEach(function(fid){ chatLastSaved[fid]=JSON.stringify(chatData[fid]); });
+      chatReady=true;
+      var puts=Object.keys(chatData).map(function(fid){ return dbPut("chatLogs",{id:fid,msgs:chatData[fid]}).catch(function(){}); });
+      return Promise.all(puts).then(function(){
+        if(legacy){ try{ __store.removeItem(STORAGE_KEY_CHAT); }catch(e){} }
+        afterChatLoaded();
+      });
+    }).catch(function(){
+      // IndexedDB 不可用时退回“每个联系人一个 localStorage 键”，依然分开储存
+      chatUseFallback=true;
+      var map={};
+      try{
+        var n=__rawStore.length;
+        for(var i=0;i<n;i++){
+          var k=__rawStore.key(i);
+          if(k&&k.indexOf("violet_chat_log_v2:")===0){
+            try{ var arr=JSON.parse(__rawStore.getItem(k)); if(Array.isArray(arr)) map[k.slice("violet_chat_log_v2:".length)]=arr; }catch(e){}
+          }
+        }
+      }catch(e){}
+      var legacy=chatReadLegacy();
+      var firstRun=!Object.keys(map).length&&!legacy;
+      if(legacy){ Object.keys(legacy).forEach(function(fid){ if(Array.isArray(legacy[fid])&&!map[fid]) map[fid]=legacy[fid]; }); }
+      map=chatMergePending(map);
+      chatData=map;
+      if(dreamDeleted()) delete chatData.fox;
+      if(firstRun&&!dreamDeleted()&&!chatData.fox){ chatData.fox=[{from:"them",text:"嗨，今天也要好好照顾自己呀。看看今天的字卡吧～",time:new Date().toISOString()}]; }
+      Object.keys(chatData).forEach(function(fid){ chatLastSaved[fid]=JSON.stringify(chatData[fid]); });
+      chatReady=true;
+      if(legacy){ try{ __store.removeItem(STORAGE_KEY_CHAT); }catch(e){} }
+      afterChatLoaded();
+    });
+  }
+  function saveChatNow(){
+    if(!chatReady){ chatPendingSave=true; return; }
+    var writes=[], removals=[];
+    Object.keys(chatData).forEach(function(fid){
+      var s=JSON.stringify(chatData[fid]||[]);
+      if(chatLastSaved[fid]!==s){ chatLastSaved[fid]=s; writes.push(fid); }
+    });
+    Object.keys(chatLastSaved).forEach(function(fid){
+      if(!Object.prototype.hasOwnProperty.call(chatData,fid)){ delete chatLastSaved[fid]; removals.push(fid); }
+    });
+    if(!writes.length&&!removals.length) return;
+    if(chatUseFallback){
+      writes.forEach(function(fid){ try{ __store.setItem(chatFallbackKey(fid),JSON.stringify(chatData[fid])); }catch(e){ chatWarn(); } });
+      removals.forEach(function(fid){ try{ __store.removeItem(chatFallbackKey(fid)); }catch(e){} });
+      return;
+    }
+    writes.forEach(function(fid){ dbPut("chatLogs",{id:fid,msgs:chatData[fid]}).catch(function(){ chatWarn(); }); });
+    removals.forEach(function(fid){ dbDelete("chatLogs",fid).catch(function(){}); });
+  }
+  function saveChat(){
+    if(!chatReady){ chatPendingSave=true; return; }
+    if(chatSaveTimer) clearTimeout(chatSaveTimer);
+    chatSaveTimer=setTimeout(function(){ chatSaveTimer=null; saveChatNow(); },120);
+  }
+  window.addEventListener("pagehide",function(){ if(chatSaveTimer){ clearTimeout(chatSaveTimer); chatSaveTimer=null; } saveChatNow(); });
+  document.addEventListener("visibilitychange",function(){ if(document.visibilityState==="hidden"&&chatSaveTimer){ clearTimeout(chatSaveTimer); chatSaveTimer=null; saveChatNow(); } });
   var FRIENDS=[{id:"fox"}];
   function refreshFriends(){ FRIENDS=(dreamDeleted()?[]:[{id:"fox"}]).concat((appearanceData.contacts||[]).map(function(c){ return {id:c.id}; })); }
   var chatView=$("chatView"),friendList=$("friendList"),chatMessages=$("chatMessages"),chatInput=$("chatInput"),chatSendBtn=$("chatSendBtn"),chatBackBtn=$("chatBackBtn"),chatRoomTitle=$("chatRoomTitle");
@@ -7705,10 +7901,13 @@ renderChatEmojiPanel=function(){
 
 // ================= 回复引擎（角色私人库感知 + 表情概率 + 拍一拍） =================
 function buildReplyBubblesFor(fid){
-  // 正常回复：只从该联系人个人字卡库+公用字卡库平均随机抽取，1-3条
+  // 正常回复：只从该联系人个人字卡库+公用字卡库平均随机抽取
   var lo=Math.max(1,Math.min(3,parseInt(replySettings.minPhrases)||1));
   var hi=Math.max(lo,Math.min(3,parseInt(replySettings.maxPhrases)||3));
-  var count=lo+Math.floor(Math.random()*(hi-lo+1));
+  // 回复条数概率：1条 49%、2条 49%、3条仅 2%，最多 3 条
+  var __r=Math.random();
+  var count=__r<0.02?3:(__r<0.51?1:2);
+  count=Math.min(hi,Math.max(lo,count));
   var pool=zkCardsFor(fid).map(function(c){ return {text:c.text}; });
   var vs=voiceData.filter(function(v){ return v.owner===fid; });
   vs.forEach(function(v){ pool.push({voice:v}); });
@@ -9984,6 +10183,8 @@ var CP_REJECT_POOL=[
   updateNotifyStatus();
 
   loadCardsFromDB();
+  loadChatLogs();
+  hydrateBigBlobs();
   loadStickers();
   loadVoices();
   loadNovelLib();
