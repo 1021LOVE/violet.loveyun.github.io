@@ -1517,6 +1517,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
   <input type="password" class="pg-input" id="pgInput" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="">
   <button class="pg-btn" id="pgBtn" aria-label="进入"><svg viewBox="0 0 24 24"><path d="M12 4l-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8z"/></svg></button>
   <div class="pg-error" id="pgError"></div>
+  <div style="font-size:10px;color:#a893c8;letter-spacing:.12em;">v15 · 2026-12-02</div>
 </div>
 
 <main id="app">
@@ -1944,6 +1945,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
           <div class="narrow-entry" data-page="notify"><div class="narrow-entry-left"><span class="narrow-entry-label">消息通知</span></div><svg class="narrow-entry-arrow" viewBox="0 0 24 24"><path d="M8.59 16.59L13.17 12 8.59 7.41 10 6l6 6-6 6z"/></svg></div>
           <div class="narrow-entry" data-page="backup"><div class="narrow-entry-left"><span class="narrow-entry-label">备份与导出</span></div><svg class="narrow-entry-arrow" viewBox="0 0 24 24"><path d="M8.59 16.59L13.17 12 8.59 7.41 10 6l6 6-6 6z"/></svg></div>
           <div class="narrow-entry" id="settingsBtnAi"><div class="narrow-entry-left"><span class="narrow-entry-label">AI配置</span></div><svg class="narrow-entry-arrow" viewBox="0 0 24 24"><path d="M8.59 16.59L13.17 12 8.59 7.41 10 6l6 6-6 6z"/></svg></div>
+          <div class="card-stats" style="text-align:center;padding:10px 0 4px;">当前版本 v15 · 2026-12-02</div>
         </div>
       </div>
 
@@ -3419,8 +3421,21 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
     var c=(appearanceData.contacts||[]).find(function(x){ return x.id===id; });
     return c||{name:"联系人",avatar:"",chatBg:""};
   }
+  // 内存优化：dataURL 转成缓存 blobURL，避免每条消息重复嵌入大段 base64 导致 WebView 内存溢出卡退
+  var srcUrlCache={};
+  function srcUrl(u){
+    if(!u||typeof u!=="string"||u.indexOf("data:")!==0) return u;
+    if(srcUrlCache[u]) return srcUrlCache[u];
+    try{
+      var parts=u.split(","); var mime=(parts[0].match(/:(.*?);/)||[,"image/png"])[1];
+      var bin=atob(parts[1]); var arr=new Uint8Array(bin.length);
+      for(var i=0;i<bin.length;i++) arr[i]=bin.charCodeAt(i);
+      var bu=URL.createObjectURL(new Blob([arr],{type:mime}));
+      srcUrlCache[u]=bu; return bu;
+    }catch(e){ return u; }
+  }
   function avatarInner(profile,fallback){
-    if(profile&&profile.avatar) return '<img src="'+profile.avatar+'" alt="">';
+    if(profile&&profile.avatar) return '<img src="'+srcUrl(profile.avatar)+'" alt="" decoding="async">';
     var name=(profile&&profile.name)||fallback||"?"; return escapeHtml(name.charAt(0));
   }
   function renderProfileCards(){
@@ -5601,7 +5616,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
     if(!q) return "";
     var who=q.from==="me"?getMeProfile().name:getFriendProfile(currentFriendId).name;
     var thumb="";
-    if(q.dataUrl) thumb='<img src="'+q.dataUrl+'">';
+    if(q.dataUrl) thumb='<img src="'+srcUrl(q.dataUrl)+'" decoding="async">';
     else if(q.mediaId) thumb='<img data-qmedia="'+q.mediaId+'">';
     return '<div class="quote-block">'+thumb+'<span>'+escapeHtml(who)+"："+escapeHtml(q.text||"")+'</span></div>';
   }
@@ -5610,8 +5625,24 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
       getChatMediaUrl(img.getAttribute("data-qmedia")).then(function(u){ if(u) img.src=u; });
     });
   }
+  var rmPending=false, renderCap=150;
   function renderMessages(){
-    var msgs=chatData[currentFriendId]||[]; chatMessages.innerHTML="";
+    if(rmPending) return;
+    rmPending=true;
+    requestAnimationFrame(function(){ rmPending=false; renderMessagesNow(); });
+  }
+  function renderMessagesNow(){
+    var all=chatData[currentFriendId]||[];
+    var msgs=all;
+    chatMessages.innerHTML="";
+    if(all.length>renderCap){
+      var more=document.createElement("button");
+      more.className="msg-time"; more.style.cssText="border:none;background:#f0e8fa;color:#8f5fc9;border-radius:99px;padding:6px 14px;cursor:pointer;font-family:inherit;";
+      more.textContent="加载更早消息（还有 "+(all.length-renderCap)+" 条）";
+      more.addEventListener("click",function(){ renderCap+=150; renderMessagesNow(); });
+      chatMessages.appendChild(more);
+      msgs=all.slice(-renderCap);
+    }
     var lastDate=""; var me=getMeProfile(),dream=getFriendProfile(currentFriendId);
     if(dream.blocked){ var bl=document.createElement("div"); bl.className="msg-system"; bl.textContent="该联系人已被拉黑，暂无法收发新消息"; chatMessages.appendChild(bl); }
     msgs.forEach(function(m,mi){
@@ -5692,7 +5723,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
       } else if (m.type === "emoji") {
         row.innerHTML = side + '<div class="bubble" style="background:transparent; box-shadow:none; font-size:32px; padding:0;">' + (qh?'<div style="font-size:12px;">'+qh+'</div>':'') + m.text + '</div>';
       } else if (m.type === "sticker") {
-        row.innerHTML = side + '<div style="max-width:68%;">' + qh + '<div class="bubble" style="background:transparent; box-shadow:none; padding:0;"><img src="' + m.text + '" style="max-width:120px; max-height:120px; border-radius:8px; display:block;"></div></div>';
+        row.innerHTML = side + '<div style="max-width:68%;">' + qh + '<div class="bubble" style="background:transparent; box-shadow:none; padding:0;"><img src="' + srcUrl(m.text) + '" decoding="async" style="max-width:120px; max-height:120px; border-radius:8px; display:block;"></div></div>';
       } else if (m.type === "photos") {
         var ids=m.mediaIds||[];
         var wrap=document.createElement("div"); wrap.style.maxWidth="68%"; wrap.innerHTML=qh;
@@ -5721,7 +5752,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
         var btns="";
         if(m.status==="pending" && m.from==="them" && m.target==="me"){ btns='<div class="ap-btns"><button class="ap-no">拒绝</button><button class="ap-yes">同意</button></div>'; }
         else { btns='<div class="ap-status">'+(m.status==="accepted"?"已同意更换":m.status==="rejected"?"已拒绝":(m.from==="me"?"等待TA回应…":""))+'</div>'; }
-        ap.innerHTML='<img src="'+(m.avatarData||"")+'"><div class="ap-text">'+escapeHtml(m.text||(m.from==="me"?"我正在向TA推荐此头像，是否同意更换？":"对方想给你换这个头像，是否同意？"))+'</div>'+btns;
+        ap.innerHTML='<img src="'+srcUrl(m.avatarData||"")+'" decoding="async"><div class="ap-text">'+escapeHtml(m.text||(m.from==="me"?"我正在向TA推荐此头像，是否同意更换？":"对方想给你换这个头像，是否同意？"))+'</div>'+btns;
         if(m.status==="pending" && m.from==="them" && m.target==="me"){
           ap.querySelector(".ap-yes").addEventListener("click",function(){
             appearanceData.profile.me.avatar=m.avatarData; m.status="accepted"; saveChat(); syncAllAvatars(); renderMessages(); toast("头像已更换");
@@ -5730,7 +5761,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
         }
         row.innerHTML=side; row.appendChild(ap);
       } else if (m.type === "avatarNotice") {
-        row.innerHTML = side + '<div class="avatar-propose"><img src="'+(m.avatarData||"")+'"><div class="ap-text">'+escapeHtml(m.text||"对方已主动更换头像")+'</div></div>';
+        row.innerHTML = side + '<div class="avatar-propose"><img src="'+srcUrl(m.avatarData||"")+'" decoding="async"><div class="ap-text">'+escapeHtml(m.text||"对方已主动更换头像")+'</div></div>';
       } else if (m.type === "comboCard") {
         var cc=document.createElement("div"); cc.className="msg-combo-card";
         cc.innerHTML='<div class="msg-combo-title">留 言 字 卡</div><div class="msg-combo-text"></div>';
@@ -6173,7 +6204,7 @@ html.ios-app #chatHeadMenu{ top:calc(var(--ios-top) + 62px); }
     if(mediaUrlCache[id]) return Promise.resolve(mediaUrlCache[id]);
     return dbGetOne("chatMedia",id).then(function(rec){
       if(!rec) return "";
-      var u=rec.dataUrl||(rec.blob?URL.createObjectURL(rec.blob):"");
+      var u=rec.dataUrl?srcUrl(rec.dataUrl):(rec.blob?URL.createObjectURL(rec.blob):"");
       if(u) mediaUrlCache[id]=u;
       return u;
     }).catch(function(){ return ""; });
@@ -8987,7 +9018,7 @@ renderMoments=function(){
     var mediaHtml="";
     if(moment.images&&moment.images.length){
       mediaHtml='<div class="moment-media">';
-      moment.images.forEach(function(img){ mediaHtml+='<img src="'+img+'" alt="image">'; });
+      moment.images.forEach(function(img){ mediaHtml+='<img src="'+srcUrl(img)+'" alt="image" decoding="async">'; });
       mediaHtml+='</div>';
     }else if(moment.video){ mediaHtml='<div class="moment-media" style="grid-template-columns:1fr;"><video src="'+moment.video+'" controls></video></div>'; }
     var likesHtml=(moment.likes&&moment.likes.length)?'<div class="moment-like-row">❤️ '+moment.likes.map(escapeHtml).join("，")+'</div>':"";
